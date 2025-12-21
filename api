@@ -1,0 +1,630 @@
+# betting_api.py - Flask API Endpoints for Betting System
+
+from flask import Blueprint, jsonify, request
+from datetime import datetime
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from betting_simulator import (
+    BettingSimulator, OddsComparison, BettingStrategy,
+    OddsScraper, run_betting_simulation
+)
+import os
+
+betting_bp = Blueprint('betting', __name__, url_prefix='/api/betting')
+
+DB_CONFIG = {
+    'host': os.getenv('DB_HOST', 'localhost'),
+    'database': os.getenv('DB_NAME', 'tennis_predictor'),
+    'user': os.getenv('DB_USER', 'postgres'),
+    'password': os.getenv('DB_PASSWORD', 'password'),
+    'port': os.getenv('DB_PORT', '5432')
+}
+
+def get_db_connection():
+    return psycopg2.connect(**DB_CONFIG, cursor_factory=RealDictCursor)
+
+# ==================== ODDS ENDPOINTS ====================
+
+@betting_bp.route('/odds/match/<int:match_id>', methods=['GET'])
+def get_match_odds(match_id):
+    """Get all sportsbook odds for a specific match"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT so.*, m.tournament, m.match_date, m.surface,
+                   p1.name as player1_full_name, p2.name as player2_full_name
+            FROM sportsbook_odds so
+            JOIN matches m ON so.match_id = m.match_id
+            JOIN players p1 ON m.player1_id = p1.player_id
+            JOIN players p2 ON m.player2_id = p2.player_id
+            WHERE so.match_id = %s
+            ORDER BY so.sportsbook
+        """, (match_id,))
+        
+        odds = cur.fetchall()
+        
+        if not odds:
+            return jsonify({
+                'status': 'error',
+                'message': 'No odds found for this match'
+            }), 404
+        
+        # Get best odds
+        best_player1 = max(odds, key=lambda x: x['player1_odds'])
+        best_player2 = max(odds, key=lambda x: x['player2_odds'])
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': {
+                'match_id': match_id,
+                'tournament': odds[0]['tournament'],
+                'match_date': odds[0]['match_date'].isoformat(),
+                'odds': odds,
+                'best_odds': {
+                    'player1': {
+                        'sportsbook': best_player1['sportsbook'],
+                        'odds': float(best_player1['player1_odds']),
+                        'american': best_player1['player1_american']
+                    },
+                    'player2': {
+                        'sportsbook': best_player2['sportsbook'],
+                        'odds': float(best_player2['player2_odds']),
+                        'american': best_player2['player2_american']
+                    }
+                }
+            },
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/odds/upcoming', methods=['GET'])
+def get_upcoming_odds():
+    """Get odds for all upcoming matches"""
+    try:
+        days = request.args.get('days', 7, type=int)
+        sportsbook = request.args.get('sportsbook', None)
+        
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        query = """
+            SELECT DISTINCT ON (so.match_id, so.sportsbook)
+                so.*, m.tournament, m.match_date, m.surface, m.round
+            FROM sportsbook_odds so
+            JOIN matches m ON so.match_id = m.match_id
+            WHERE m.match_date BETWEEN CURRENT_DATE AND CURRENT_DATE + %s
+              AND m.winner_id IS NULL
+        """
+        params = [days]
+        
+        if sportsbook:
+            query += " AND so.sportsbook = %s"
+            params.append(sportsbook)
+        
+        query += " ORDER BY so.match_id, so.sportsbook, so.scraped_at DESC"
+        
+        cur.execute(query, params)
+        odds = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': odds,
+            'count': len(odds),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/odds/best', methods=['GET'])
+def get_best_odds():
+    """Get best available odds across all sportsbooks"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT * FROM best_odds_by_match
+            ORDER BY match_id
+        """)
+        
+        best_odds = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': best_odds,
+            'count': len(best_odds),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/odds/scrape', methods=['POST'])
+def scrape_odds():
+    """Manually trigger odds scraping"""
+    try:
+        scraper = OddsScraper()
+        api_data = scraper.fetch_odds_from_api()
+        
+        if not api_data:
+            return jsonify({
+                'status': 'error',
+                'message': 'Failed to fetch odds from API'
+            }), 500
+        
+        odds_list = scraper.parse_odds_data(api_data)
+        
+        # Save to database
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        saved_count = 0
+        for odds in odds_list:
+            try:
+                # Match players to existing matches
+                cur.execute("""
+                    SELECT m.match_id
+                    FROM matches m
+                    JOIN players p1 ON m.player1_id = p1.player_id
+                    JOIN players p2 ON m.player2_id = p2.player_id
+                    WHERE (p1.name ILIKE %s OR p2.name ILIKE %s)
+                      AND (p1.name ILIKE %s OR p2.name ILIKE %s)
+                      AND m.match_date >= CURRENT_DATE
+                      AND m.winner_id IS NULL
+                    LIMIT 1
+                """, (odds.player1_name, odds.player1_name, odds.player2_name, odds.player2_name))
+                
+                match = cur.fetchone()
+                
+                if match:
+                    cur.execute("""
+                        INSERT INTO sportsbook_odds 
+                        (match_id, sportsbook, player1_name, player2_name, 
+                         player1_odds, player2_odds, player1_american, player2_american)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (match_id, sportsbook) 
+                        DO UPDATE SET
+                            player1_odds = EXCLUDED.player1_odds,
+                            player2_odds = EXCLUDED.player2_odds,
+                            player1_american = EXCLUDED.player1_american,
+                            player2_american = EXCLUDED.player2_american,
+                            last_updated = CURRENT_TIMESTAMP
+                    """, (
+                        match['match_id'], odds.sportsbook, odds.player1_name, odds.player2_name,
+                        odds.player1_odds, odds.player2_odds, odds.player1_american, odds.player2_american
+                    ))
+                    saved_count += 1
+            except Exception as e:
+                print(f"Error saving odds: {e}")
+                continue
+        
+        conn.commit()
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'message': f'Scraped and saved {saved_count} odds records',
+            'data': {
+                'total_fetched': len(odds_list),
+                'saved': saved_count
+            },
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# ==================== COMPARISON ENDPOINTS ====================
+
+@betting_bp.route('/compare/match/<int:match_id>', methods=['GET'])
+def compare_match_odds(match_id):
+    """Compare our prediction with sportsbook odds"""
+    try:
+        comparator = OddsComparison()
+        comparison = comparator.compare_predictions_with_odds(match_id)
+        
+        if 'error' in comparison:
+            return jsonify({
+                'status': 'error',
+                'message': comparison['error']
+            }), 404
+        
+        return jsonify({
+            'status': 'success',
+            'data': comparison,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/compare/value-bets', methods=['GET'])
+def get_value_bets():
+    """Find all current value betting opportunities"""
+    try:
+        min_edge = request.args.get('min_edge', 5.0, type=float)
+        
+        comparator = OddsComparison()
+        value_bets = comparator.find_all_value_bets(min_edge)
+        
+        return jsonify({
+            'status': 'success',
+            'data': value_bets,
+            'count': len(value_bets),
+            'min_edge': min_edge,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/compare/all-upcoming', methods=['GET'])
+def compare_all_upcoming():
+    """Compare predictions vs odds for all upcoming matches"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT * FROM prediction_odds_comparison
+            ORDER BY our_edge DESC
+        """)
+        
+        comparisons = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': comparisons,
+            'count': len(comparisons),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# ==================== SIMULATION ENDPOINTS ====================
+
+@betting_bp.route('/simulate/run', methods=['POST'])
+def run_simulation():
+    """Run betting simulation with specified parameters"""
+    try:
+        data = request.get_json()
+        
+        initial_bankroll = data.get('initial_bankroll', 1000.0)
+        strategy = data.get('strategy', 'confidence')
+        
+        # Convert strategy string to enum
+        try:
+            strategy_enum = BettingStrategy[strategy.upper()]
+        except KeyError:
+            return jsonify({
+                'status': 'error',
+                'message': f'Invalid strategy: {strategy}'
+            }), 400
+        
+        # Run simulation
+        result = run_betting_simulation(initial_bankroll, strategy_enum)
+        
+        return jsonify({
+            'status': 'success',
+            'data': result,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/simulate/compare-strategies', methods=['POST'])
+def compare_strategies():
+    """Compare performance across all betting strategies"""
+    try:
+        data = request.get_json()
+        initial_bankroll = data.get('initial_bankroll', 1000.0)
+        
+        results = {}
+        for strategy in BettingStrategy:
+            result = run_betting_simulation(initial_bankroll, strategy)
+            results[strategy.value] = result['roi_metrics']
+        
+        # Find best strategy
+        best_strategy = max(results.items(), key=lambda x: x[1]['roi'])
+        
+        return jsonify({
+            'status': 'success',
+            'data': {
+                'strategies': results,
+                'best_strategy': {
+                    'name': best_strategy[0],
+                    'metrics': best_strategy[1]
+                }
+            },
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/simulate/results', methods=['GET'])
+def get_simulation_results():
+    """Get all simulation results"""
+    try:
+        strategy = request.args.get('strategy', None)
+        limit = request.args.get('limit', 100, type=int)
+        
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        query = """
+            SELECT bs.*, m.tournament, m.match_date, m.surface
+            FROM betting_simulations bs
+            JOIN matches m ON bs.match_id = m.match_id
+            WHERE 1=1
+        """
+        params = []
+        
+        if strategy:
+            query += " AND bs.strategy = %s"
+            params.append(strategy)
+        
+        query += " ORDER BY bs.bet_placed_at DESC LIMIT %s"
+        params.append(limit)
+        
+        cur.execute(query, params)
+        results = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': results,
+            'count': len(results),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# ==================== ROI & PERFORMANCE ENDPOINTS ====================
+
+@betting_bp.route('/roi/overview', methods=['GET'])
+def get_roi_overview():
+    """Get overall ROI metrics"""
+    try:
+        strategy = request.args.get('strategy', None)
+        
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        query = """
+            SELECT 
+                COUNT(*) as total_bets,
+                SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) as wins,
+                SUM(CASE WHEN result = 'loss' THEN 1 ELSE 0 END) as losses,
+                SUM(CASE WHEN result = 'pending' THEN 1 ELSE 0 END) as pending,
+                ROUND(100.0 * SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) / 
+                      NULLIF(SUM(CASE WHEN result IN ('win', 'loss') THEN 1 ELSE 0 END), 0), 2) as win_rate,
+                ROUND(SUM(stake), 2) as total_staked,
+                ROUND(SUM(profit), 2) as total_profit,
+                ROUND(100.0 * SUM(profit) / NULLIF(SUM(stake), 0), 2) as roi,
+                ROUND(AVG(odds), 2) as avg_odds,
+                ROUND(AVG(CASE WHEN result = 'win' THEN odds END), 2) as avg_winning_odds
+            FROM betting_simulations
+            WHERE 1=1
+        """
+        params = []
+        
+        if strategy:
+            query += " AND strategy = %s"
+            params.append(strategy)
+        
+        cur.execute(query, params)
+        overview = cur.fetchone()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': overview,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/roi/by-strategy', methods=['GET'])
+def get_roi_by_strategy():
+    """Get ROI breakdown by betting strategy"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("SELECT * FROM strategy_performance")
+        strategies = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': strategies,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/roi/by-sportsbook', methods=['GET'])
+def get_roi_by_sportsbook():
+    """Get ROI breakdown by sportsbook"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("SELECT * FROM sportsbook_roi_analysis")
+        sportsbooks = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': sportsbooks,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/roi/daily', methods=['GET'])
+def get_daily_roi():
+    """Get daily ROI performance"""
+    try:
+        days = request.args.get('days', 30, type=int)
+        
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT * FROM daily_betting_performance
+            WHERE bet_date >= CURRENT_DATE - %s
+            ORDER BY bet_date DESC
+        """, (days,))
+        
+        daily_performance = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': daily_performance,
+            'count': len(daily_performance),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/roi/bankroll-history', methods=['GET'])
+def get_bankroll_history():
+    """Get bankroll growth over time"""
+    try:
+        strategy = request.args.get('strategy', None)
+        
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        query = """
+            SELECT * FROM bankroll_history
+            WHERE 1=1
+        """
+        params = []
+        
+        if strategy:
+            query += " AND strategy = %s"
+            params.append(strategy)
+        
+        query += " ORDER BY recorded_at ASC"
+        
+        cur.execute(query, params)
+        history = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': history,
+            'count': len(history),
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# ==================== ANALYTICS ENDPOINTS ====================
+
+@betting_bp.route('/analytics/confidence-roi', methods=['GET'])
+def get_confidence_roi_correlation():
+    """Analyze ROI by confidence level"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT 
+                CASE 
+                    WHEN confidence >= 80 THEN '80%+'
+                    WHEN confidence >= 70 THEN '70-80%'
+                    WHEN confidence >= 60 THEN '60-70%'
+                    ELSE '<60%'
+                END as confidence_range,
+                COUNT(*) as total_bets,
+                SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) as wins,
+                ROUND(100.0 * SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) / COUNT(*), 2) as win_rate,
+                ROUND(SUM(stake), 2) as total_staked,
+                ROUND(SUM(profit), 2) as total_profit,
+                ROUND(100.0 * SUM(profit) / SUM(stake), 2) as roi
+            FROM betting_simulations
+            WHERE result IN ('win', 'loss')
+            GROUP BY confidence_range
+            ORDER BY confidence_range DESC
+        """)
+        
+        confidence_analysis = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': confidence_analysis,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+@betting_bp.route('/analytics/surface-roi', methods=['GET'])
+def get_surface_roi():
+    """Analyze ROI by court surface"""
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        
+        cur.execute("""
+            SELECT 
+                m.surface,
+                COUNT(*) as total_bets,
+                SUM(CASE WHEN bs.result = 'win' THEN 1 ELSE 0 END) as wins,
+                ROUND(100.0 * SUM(CASE WHEN bs.result = 'win' THEN 1 ELSE 0 END) / COUNT(*), 2) as win_rate,
+                ROUND(SUM(bs.stake), 2) as total_staked,
+                ROUND(SUM(bs.profit), 2) as total_profit,
+                ROUND(100.0 * SUM(bs.profit) / SUM(bs.stake), 2) as roi
+            FROM betting_simulations bs
+            JOIN matches m ON bs.match_id = m.match_id
+            WHERE bs.result IN ('win', 'loss')
+            GROUP BY m.surface
+            ORDER BY roi DESC
+        """)
+        
+        surface_analysis = cur.fetchall()
+        
+        cur.close()
+        conn.close()
+        
+        return jsonify({
+            'status': 'success',
+            'data': surface_analysis,
+            'timestamp': datetime.now().isoformat()
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 500
+
+# Register blueprint
+def register_betting_routes(app):
+    app.register_blueprint(betting_bp)
