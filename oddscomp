@@ -1,0 +1,655 @@
+# betting_simulator.py - Comprehensive Betting Simulation and ROI Tracking System
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import requests
+from datetime import datetime, timedelta
+import logging
+from typing import Dict, List, Tuple
+import json
+from dataclasses import dataclass
+from enum import Enum
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Database Configuration
+DB_CONFIG = {
+    'host': 'localhost',
+    'database': 'tennis_predictor',
+    'user': 'postgres',
+    'password': 'password',
+    'port': '5432'
+}
+
+class BettingStrategy(Enum):
+    """Different betting strategies"""
+    FLAT = "flat"  # Fixed stake per bet
+    KELLY = "kelly"  # Kelly Criterion
+    CONFIDENCE = "confidence"  # Stake based on confidence level
+    VALUE = "value"  # Only bet when we find value vs bookmaker odds
+
+class Sportsbook(Enum):
+    """Supported sportsbooks"""
+    DRAFTKINGS = "draftkings"
+    FANDUEL = "fanduel"
+    PINNACLE = "pinnacle"
+    BETMGM = "betmgm"
+
+@dataclass
+class OddsData:
+    """Structured odds data from sportsbooks"""
+    match_id: int
+    player1_name: str
+    player2_name: str
+    sportsbook: str
+    player1_odds: float  # Decimal odds
+    player2_odds: float
+    player1_american: int  # American odds
+    player2_american: int
+    timestamp: datetime
+    
+    @property
+    def player1_implied_prob(self) -> float:
+        """Calculate implied probability from odds"""
+        return 1 / self.player1_odds if self.player1_odds > 0 else 0
+    
+    @property
+    def player2_implied_prob(self) -> float:
+        return 1 / self.player2_odds if self.player2_odds > 0 else 0
+    
+    @property
+    def vig(self) -> float:
+        """Calculate the vig (overround)"""
+        return (self.player1_implied_prob + self.player2_implied_prob - 1) * 100
+
+@dataclass
+class BetSimulation:
+    """Single bet simulation"""
+    bet_id: int
+    match_id: int
+    predicted_winner: str
+    stake: float
+    odds: float
+    potential_return: float
+    actual_winner: str
+    result: str  # 'win', 'loss', 'pending'
+    profit: float
+    strategy: str
+    confidence: float
+    sportsbook: str
+
+class OddsScraper:
+    """Scraper for sportsbook odds"""
+    
+    def __init__(self):
+        self.api_keys = {
+            'the_odds_api': 'YOUR_API_KEY_HERE'  # Get free key from the-odds-api.com
+        }
+    
+    def fetch_odds_from_api(self, sport='tennis_atp') -> List[Dict]:
+        """Fetch odds from The Odds API"""
+        try:
+            api_key = self.api_keys['the_odds_api']
+            url = f"https://api.the-odds-api.com/v4/sports/{sport}/odds/"
+            
+            params = {
+                'apiKey': api_key,
+                'regions': 'us',
+                'markets': 'h2h',
+                'oddsFormat': 'decimal',
+                'bookmakers': 'draftkings,fanduel,pinnacle'
+            }
+            
+            response = requests.get(url, params=params)
+            response.raise_for_status()
+            
+            data = response.json()
+            logger.info(f"Fetched odds for {len(data)} matches from API")
+            return data
+            
+        except Exception as e:
+            logger.error(f"Error fetching odds from API: {e}")
+            return []
+    
+    def parse_odds_data(self, api_data: List[Dict]) -> List[OddsData]:
+        """Parse API data into structured OddsData objects"""
+        odds_list = []
+        
+        for match in api_data:
+            try:
+                commence_time = datetime.fromisoformat(match['commence_time'].replace('Z', '+00:00'))
+                home_team = match['home_team']
+                away_team = match['away_team']
+                
+                for bookmaker in match.get('bookmakers', []):
+                    bookmaker_name = bookmaker['key']
+                    
+                    for market in bookmaker.get('markets', []):
+                        if market['key'] == 'h2h':
+                            outcomes = market['outcomes']
+                            
+                            player1_odds = next((o['price'] for o in outcomes if o['name'] == home_team), None)
+                            player2_odds = next((o['price'] for o in outcomes if o['name'] == away_team), None)
+                            
+                            if player1_odds and player2_odds:
+                                odds_data = OddsData(
+                                    match_id=0,  # Will be matched later
+                                    player1_name=home_team,
+                                    player2_name=away_team,
+                                    sportsbook=bookmaker_name,
+                                    player1_odds=player1_odds,
+                                    player2_odds=player2_odds,
+                                    player1_american=self.decimal_to_american(player1_odds),
+                                    player2_american=self.decimal_to_american(player2_odds),
+                                    timestamp=datetime.now()
+                                )
+                                odds_list.append(odds_data)
+                
+            except Exception as e:
+                logger.error(f"Error parsing match odds: {e}")
+                continue
+        
+        return odds_list
+    
+    @staticmethod
+    def decimal_to_american(decimal_odds: float) -> int:
+        """Convert decimal odds to American odds"""
+        if decimal_odds >= 2.0:
+            return int((decimal_odds - 1) * 100)
+        else:
+            return int(-100 / (decimal_odds - 1))
+    
+    @staticmethod
+    def american_to_decimal(american_odds: int) -> float:
+        """Convert American odds to decimal odds"""
+        if american_odds > 0:
+            return (american_odds / 100) + 1
+        else:
+            return (100 / abs(american_odds)) + 1
+
+class BettingSimulator:
+    """Main betting simulator with ROI tracking"""
+    
+    def __init__(self, initial_bankroll: float = 1000.0):
+        self.initial_bankroll = initial_bankroll
+        self.current_bankroll = initial_bankroll
+        self.bets: List[BetSimulation] = []
+        self.odds_scraper = OddsScraper()
+    
+    def get_db_connection(self):
+        return psycopg2.connect(**DB_CONFIG, cursor_factory=RealDictCursor)
+    
+    def calculate_kelly_stake(self, probability: float, odds: float, bankroll: float, 
+                             kelly_fraction: float = 0.25) -> float:
+        """Calculate optimal stake using Kelly Criterion"""
+        # Kelly formula: f = (bp - q) / b
+        # f = fraction of bankroll to bet
+        # b = odds - 1 (decimal odds - 1)
+        # p = probability of winning
+        # q = probability of losing (1 - p)
+        
+        b = odds - 1
+        p = probability / 100  # Convert percentage to decimal
+        q = 1 - p
+        
+        kelly_percentage = (b * p - q) / b
+        
+        # Apply fractional Kelly for risk management
+        kelly_percentage = max(0, kelly_percentage * kelly_fraction)
+        
+        stake = bankroll * kelly_percentage
+        return round(stake, 2)
+    
+    def calculate_confidence_stake(self, confidence: float, base_stake: float, 
+                                   min_confidence: float = 60.0) -> float:
+        """Calculate stake based on prediction confidence"""
+        if confidence < min_confidence:
+            return 0
+        
+        # Scale stake linearly with confidence
+        # 60% confidence = 0.5x base stake
+        # 100% confidence = 2x base stake
+        multiplier = 0.5 + (confidence - min_confidence) / (100 - min_confidence) * 1.5
+        
+        return round(base_stake * multiplier, 2)
+    
+    def find_value_bets(self, predicted_prob: float, bookmaker_odds: float, 
+                       min_edge: float = 0.05) -> bool:
+        """Determine if there's value in the bet"""
+        # Calculate fair odds from our prediction
+        fair_odds = 100 / predicted_prob
+        
+        # Calculate expected value
+        bookmaker_implied = 100 / bookmaker_odds
+        edge = (predicted_prob - bookmaker_implied) / 100
+        
+        return edge > min_edge
+    
+    def get_best_odds(self, match_id: int, player_name: str) -> Tuple[float, str]:
+        """Get best available odds across all sportsbooks"""
+        conn = self.get_db_connection()
+        cur = conn.cursor()
+        
+        try:
+            cur.execute("""
+                SELECT sportsbook, player1_odds, player2_odds, player1_name, player2_name
+                FROM sportsbook_odds
+                WHERE match_id = %s
+                ORDER BY 
+                    CASE 
+                        WHEN player1_name = %s THEN player1_odds
+                        WHEN player2_name = %s THEN player2_odds
+                    END DESC
+                LIMIT 1
+            """, (match_id, player_name, player_name))
+            
+            result = cur.fetchone()
+            
+            if result:
+                if result['player1_name'] == player_name:
+                    return result['player1_odds'], result['sportsbook']
+                else:
+                    return result['player2_odds'], result['sportsbook']
+            
+            return 2.0, 'unknown'  # Default odds if not found
+            
+        finally:
+            cur.close()
+            conn.close()
+    
+    def simulate_bet(self, match_id: int, predicted_winner: str, confidence: float,
+                    strategy: BettingStrategy = BettingStrategy.CONFIDENCE,
+                    base_stake: float = 10.0) -> BetSimulation:
+        """Simulate a single bet"""
+        
+        # Get best odds for the predicted winner
+        odds, sportsbook = self.get_best_odds(match_id, predicted_winner)
+        
+        # Calculate stake based on strategy
+        if strategy == BettingStrategy.FLAT:
+            stake = base_stake
+        elif strategy == BettingStrategy.KELLY:
+            stake = self.calculate_kelly_stake(confidence, odds, self.current_bankroll)
+        elif strategy == BettingStrategy.CONFIDENCE:
+            stake = self.calculate_confidence_stake(confidence, base_stake)
+        elif strategy == BettingStrategy.VALUE:
+            if self.find_value_bets(confidence, odds):
+                stake = self.calculate_confidence_stake(confidence, base_stake)
+            else:
+                stake = 0
+        else:
+            stake = base_stake
+        
+        # Don't bet more than 5% of bankroll on a single bet (safety)
+        stake = min(stake, self.current_bankroll * 0.05)
+        
+        potential_return = stake * odds if stake > 0 else 0
+        
+        bet = BetSimulation(
+            bet_id=len(self.bets) + 1,
+            match_id=match_id,
+            predicted_winner=predicted_winner,
+            stake=stake,
+            odds=odds,
+            potential_return=potential_return,
+            actual_winner='',  # Will be filled when match completes
+            result='pending',
+            profit=0,
+            strategy=strategy.value,
+            confidence=confidence,
+            sportsbook=sportsbook
+        )
+        
+        self.bets.append(bet)
+        return bet
+    
+    def update_bet_result(self, bet_id: int, actual_winner: str):
+        """Update bet with actual result"""
+        for bet in self.bets:
+            if bet.bet_id == bet_id:
+                bet.actual_winner = actual_winner
+                
+                if bet.predicted_winner == actual_winner:
+                    bet.result = 'win'
+                    bet.profit = bet.potential_return - bet.stake
+                    self.current_bankroll += bet.profit
+                else:
+                    bet.result = 'loss'
+                    bet.profit = -bet.stake
+                    self.current_bankroll += bet.profit
+                
+                break
+    
+    def calculate_roi(self) -> Dict:
+        """Calculate return on investment metrics"""
+        total_staked = sum(bet.stake for bet in self.bets if bet.result != 'pending')
+        total_profit = sum(bet.profit for bet in self.bets if bet.result != 'pending')
+        
+        wins = len([b for b in self.bets if b.result == 'win'])
+        losses = len([b for b in self.bets if b.result == 'loss'])
+        pending = len([b for b in self.bets if b.result == 'pending'])
+        
+        total_bets = wins + losses
+        win_rate = (wins / total_bets * 100) if total_bets > 0 else 0
+        roi = (total_profit / total_staked * 100) if total_staked > 0 else 0
+        
+        return {
+            'total_bets': total_bets,
+            'wins': wins,
+            'losses': losses,
+            'pending': pending,
+            'win_rate': round(win_rate, 2),
+            'total_staked': round(total_staked, 2),
+            'total_profit': round(total_profit, 2),
+            'roi': round(roi, 2),
+            'initial_bankroll': self.initial_bankroll,
+            'current_bankroll': round(self.current_bankroll, 2),
+            'bankroll_growth': round((self.current_bankroll - self.initial_bankroll) / self.initial_bankroll * 100, 2)
+        }
+    
+    def get_strategy_performance(self) -> Dict[str, Dict]:
+        """Compare performance across different strategies"""
+        strategies = {}
+        
+        for strategy in BettingStrategy:
+            strategy_bets = [b for b in self.bets if b.strategy == strategy.value and b.result != 'pending']
+            
+            if strategy_bets:
+                total_staked = sum(b.stake for b in strategy_bets)
+                total_profit = sum(b.profit for b in strategy_bets)
+                wins = len([b for b in strategy_bets if b.result == 'win'])
+                
+                strategies[strategy.value] = {
+                    'total_bets': len(strategy_bets),
+                    'wins': wins,
+                    'win_rate': round(wins / len(strategy_bets) * 100, 2),
+                    'total_staked': round(total_staked, 2),
+                    'total_profit': round(total_profit, 2),
+                    'roi': round(total_profit / total_staked * 100, 2) if total_staked > 0 else 0
+                }
+        
+        return strategies
+    
+    def get_sportsbook_performance(self) -> Dict[str, Dict]:
+        """Analyze which sportsbook provides best value"""
+        sportsbooks = {}
+        
+        for sportsbook in Sportsbook:
+            book_bets = [b for b in self.bets if b.sportsbook == sportsbook.value and b.result != 'pending']
+            
+            if book_bets:
+                total_staked = sum(b.stake for b in book_bets)
+                total_profit = sum(b.profit for b in book_bets)
+                wins = len([b for b in book_bets if b.result == 'win'])
+                
+                sportsbooks[sportsbook.value] = {
+                    'total_bets': len(book_bets),
+                    'wins': wins,
+                    'win_rate': round(wins / len(book_bets) * 100, 2),
+                    'total_staked': round(total_staked, 2),
+                    'total_profit': round(total_profit, 2),
+                    'roi': round(total_profit / total_staked * 100, 2) if total_staked > 0 else 0,
+                    'avg_odds': round(sum(b.odds for b in book_bets) / len(book_bets), 2)
+                }
+        
+        return sportsbooks
+    
+    def save_to_database(self):
+        """Save simulation results to database"""
+        conn = self.get_db_connection()
+        cur = conn.cursor()
+        
+        try:
+            for bet in self.bets:
+                cur.execute("""
+                    INSERT INTO betting_simulations 
+                    (match_id, predicted_winner, stake, odds, potential_return, 
+                     actual_winner, result, profit, strategy, confidence, sportsbook)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (match_id, strategy) DO UPDATE SET
+                        actual_winner = EXCLUDED.actual_winner,
+                        result = EXCLUDED.result,
+                        profit = EXCLUDED.profit
+                """, (
+                    bet.match_id, bet.predicted_winner, bet.stake, bet.odds,
+                    bet.potential_return, bet.actual_winner, bet.result,
+                    bet.profit, bet.strategy, bet.confidence, bet.sportsbook
+                ))
+            
+            conn.commit()
+            logger.info(f"Saved {len(self.bets)} betting simulations to database")
+            
+        except Exception as e:
+            logger.error(f"Error saving to database: {e}")
+            conn.rollback()
+        finally:
+            cur.close()
+            conn.close()
+
+class OddsComparison:
+    """Compare model predictions with sportsbook odds"""
+    
+    def __init__(self):
+        self.odds_scraper = OddsScraper()
+    
+    def get_db_connection(self):
+        return psycopg2.connect(**DB_CONFIG, cursor_factory=RealDictCursor)
+    
+    def compare_predictions_with_odds(self, match_id: int) -> Dict:
+        """Compare our prediction with all sportsbook odds"""
+        conn = self.get_db_connection()
+        cur = conn.cursor()
+        
+        try:
+            # Get our prediction
+            cur.execute("""
+                SELECT pred.*, m.player1_id, m.player2_id,
+                       p1.name as player1_name, p2.name as player2_name
+                FROM predictions pred
+                JOIN matches m ON pred.match_id = m.match_id
+                JOIN players p1 ON m.player1_id = p1.player_id
+                JOIN players p2 ON m.player2_id = p2.player_id
+                WHERE pred.match_id = %s
+            """, (match_id,))
+            
+            prediction = cur.fetchone()
+            
+            if not prediction:
+                return {'error': 'Prediction not found'}
+            
+            # Get sportsbook odds
+            cur.execute("""
+                SELECT * FROM sportsbook_odds
+                WHERE match_id = %s
+                ORDER BY sportsbook
+            """, (match_id,))
+            
+            odds_data = cur.fetchall()
+            
+            # Calculate our implied odds
+            our_confidence = prediction['confidence_score']
+            our_implied_odds = 100 / our_confidence
+            
+            # Determine predicted winner name
+            if prediction['predicted_winner'] == prediction['player1_id']:
+                predicted_winner_name = prediction['player1_name']
+                underdog_name = prediction['player2_name']
+            else:
+                predicted_winner_name = prediction['player2_name']
+                underdog_name = prediction['player1_name']
+            
+            # Compare with each sportsbook
+            comparisons = []
+            for odds in odds_data:
+                # Get odds for predicted winner
+                if odds['player1_name'] == predicted_winner_name:
+                    winner_odds = odds['player1_odds']
+                    winner_american = odds['player1_american']
+                else:
+                    winner_odds = odds['player2_odds']
+                    winner_american = odds['player2_american']
+                
+                # Calculate edge
+                bookmaker_implied_prob = (1 / winner_odds) * 100
+                edge = our_confidence - bookmaker_implied_prob
+                
+                # Determine if it's a value bet
+                is_value = edge > 5  # At least 5% edge
+                
+                comparisons.append({
+                    'sportsbook': odds['sportsbook'],
+                    'winner_odds': round(winner_odds, 2),
+                    'winner_american': winner_american,
+                    'bookmaker_implied_prob': round(bookmaker_implied_prob, 2),
+                    'our_probability': round(our_confidence, 2),
+                    'edge': round(edge, 2),
+                    'is_value': is_value,
+                    'vig': round(odds['vig'], 2)
+                })
+            
+            return {
+                'match_id': match_id,
+                'player1': prediction['player1_name'],
+                'player2': prediction['player2_name'],
+                'predicted_winner': predicted_winner_name,
+                'our_confidence': round(our_confidence, 2),
+                'our_implied_odds': round(our_implied_odds, 2),
+                'comparisons': comparisons,
+                'best_value': max(comparisons, key=lambda x: x['edge']) if comparisons else None
+            }
+            
+        finally:
+            cur.close()
+            conn.close()
+    
+    def find_all_value_bets(self, min_edge: float = 5.0) -> List[Dict]:
+        """Find all current value betting opportunities"""
+        conn = self.get_db_connection()
+        cur = conn.cursor()
+        
+        try:
+            cur.execute("""
+                SELECT DISTINCT pred.match_id
+                FROM predictions pred
+                JOIN matches m ON pred.match_id = m.match_id
+                WHERE m.match_date >= CURRENT_DATE
+                  AND m.winner_id IS NULL
+            """)
+            
+            match_ids = [row['match_id'] for row in cur.fetchall()]
+            
+            value_bets = []
+            for match_id in match_ids:
+                comparison = self.compare_predictions_with_odds(match_id)
+                
+                if 'comparisons' in comparison:
+                    for comp in comparison['comparisons']:
+                        if comp['edge'] >= min_edge:
+                            value_bets.append({
+                                **comparison,
+                                'sportsbook': comp['sportsbook'],
+                                'odds': comp['winner_odds'],
+                                'edge': comp['edge']
+                            })
+            
+            # Sort by edge descending
+            value_bets.sort(key=lambda x: x['edge'], reverse=True)
+            
+            return value_bets
+            
+        finally:
+            cur.close()
+            conn.close()
+
+def run_betting_simulation(initial_bankroll: float = 1000.0, 
+                          strategy: BettingStrategy = BettingStrategy.CONFIDENCE):
+    """Run a complete betting simulation"""
+    logger.info(f"=== Starting Betting Simulation with {strategy.value} strategy ===")
+    
+    simulator = BettingSimulator(initial_bankroll)
+    
+    conn = simulator.get_db_connection()
+    cur = conn.cursor()
+    
+    try:
+        # Get all completed matches with predictions
+        cur.execute("""
+            SELECT pred.*, m.winner_id,
+                   CASE WHEN pred.predicted_winner = m.player1_id 
+                        THEN p1.name ELSE p2.name END as predicted_winner_name,
+                   CASE WHEN m.winner_id = m.player1_id 
+                        THEN p1.name ELSE p2.name END as actual_winner_name
+            FROM predictions pred
+            JOIN matches m ON pred.match_id = m.match_id
+            JOIN players p1 ON m.player1_id = p1.player_id
+            JOIN players p2 ON m.player2_id = p2.player_id
+            WHERE m.winner_id IS NOT NULL
+            ORDER BY m.match_date ASC
+        """)
+        
+        predictions = cur.fetchall()
+        logger.info(f"Found {len(predictions)} completed matches for simulation")
+        
+        for pred in predictions:
+            # Simulate bet
+            bet = simulator.simulate_bet(
+                match_id=pred['match_id'],
+                predicted_winner=pred['predicted_winner_name'],
+                confidence=pred['confidence_score'],
+                strategy=strategy
+            )
+            
+            # Update with actual result
+            simulator.update_bet_result(bet.bet_id, pred['actual_winner_name'])
+        
+        # Calculate and display results
+        roi_metrics = simulator.calculate_roi()
+        strategy_performance = simulator.get_strategy_performance()
+        sportsbook_performance = simulator.get_sportsbook_performance()
+        
+        logger.info("\n=== Simulation Results ===")
+        logger.info(f"Total Bets: {roi_metrics['total_bets']}")
+        logger.info(f"Win Rate: {roi_metrics['win_rate']}%")
+        logger.info(f"Total Staked: ${roi_metrics['total_staked']}")
+        logger.info(f"Total Profit: ${roi_metrics['total_profit']}")
+        logger.info(f"ROI: {roi_metrics['roi']}%")
+        logger.info(f"Bankroll: ${simulator.initial_bankroll} → ${simulator.current_bankroll}")
+        logger.info(f"Growth: {roi_metrics['bankroll_growth']}%")
+        
+        # Save results
+        simulator.save_to_database()
+        
+        return {
+            'roi_metrics': roi_metrics,
+            'strategy_performance': strategy_performance,
+            'sportsbook_performance': sportsbook_performance,
+            'bets': [vars(bet) for bet in simulator.bets]
+        }
+        
+    finally:
+        cur.close()
+        conn.close()
+
+if __name__ == "__main__":
+    # Run simulation with different strategies
+    strategies = [
+        BettingStrategy.FLAT,
+        BettingStrategy.CONFIDENCE,
+        BettingStrategy.KELLY,
+        BettingStrategy.VALUE
+    ]
+    
+    results = {}
+    for strategy in strategies:
+        results[strategy.value] = run_betting_simulation(
+            initial_bankroll=1000.0,
+            strategy=strategy
+        )
+    
+    print("\n=== Strategy Comparison ===")
+    for strategy, result in results.items():
+        print(f"\n{strategy.upper()}:")
+        print(f"  ROI: {result['roi_metrics']['roi']}%")
+        print(f"  Win Rate: {result['roi_metrics']['win_rate']}%")
+        print(f"  Final Bankroll: ${result['roi_metrics']['current_bankroll']}")
