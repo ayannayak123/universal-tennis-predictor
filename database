@@ -1,0 +1,400 @@
+-- betting_schema.sql - Database Schema for Betting Simulation System
+
+-- ==================== SPORTSBOOK ODDS TABLE ====================
+CREATE TABLE IF NOT EXISTS sportsbook_odds (
+    odds_id SERIAL PRIMARY KEY,
+    match_id INTEGER REFERENCES matches(match_id) ON DELETE CASCADE,
+    sportsbook VARCHAR(50) NOT NULL CHECK (sportsbook IN ('draftkings', 'fanduel', 'pinnacle', 'betmgm', 'caesars', 'bet365')),
+    player1_name VARCHAR(255) NOT NULL,
+    player2_name VARCHAR(255) NOT NULL,
+    player1_odds DECIMAL(6,2) NOT NULL,  -- Decimal odds (e.g., 2.50)
+    player2_odds DECIMAL(6,2) NOT NULL,
+    player1_american INTEGER,  -- American odds (e.g., +150, -200)
+    player2_american INTEGER,
+    player1_implied_prob DECIMAL(5,2),  -- Implied probability %
+    player2_implied_prob DECIMAL(5,2),
+    vig DECIMAL(5,2),  -- Bookmaker margin/vigorish
+    scraped_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    last_updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(match_id, sportsbook)
+);
+
+CREATE INDEX idx_odds_match ON sportsbook_odds(match_id);
+CREATE INDEX idx_odds_sportsbook ON sportsbook_odds(sportsbook);
+CREATE INDEX idx_odds_scraped ON sportsbook_odds(scraped_at DESC);
+
+-- ==================== BETTING SIMULATIONS TABLE ====================
+CREATE TABLE IF NOT EXISTS betting_simulations (
+    simulation_id SERIAL PRIMARY KEY,
+    match_id INTEGER REFERENCES matches(match_id) ON DELETE CASCADE,
+    predicted_winner VARCHAR(255) NOT NULL,
+    stake DECIMAL(10,2) NOT NULL,
+    odds DECIMAL(6,2) NOT NULL,
+    potential_return DECIMAL(10,2) NOT NULL,
+    actual_winner VARCHAR(255),
+    result VARCHAR(20) CHECK (result IN ('win', 'loss', 'pending', 'push')),
+    profit DECIMAL(10,2) DEFAULT 0,
+    strategy VARCHAR(50) NOT NULL CHECK (strategy IN ('flat', 'kelly', 'confidence', 'value')),
+    confidence DECIMAL(5,2),
+    sportsbook VARCHAR(50),
+    bet_placed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    result_updated_at TIMESTAMP,
+    UNIQUE(match_id, strategy)
+);
+
+CREATE INDEX idx_sim_match ON betting_simulations(match_id);
+CREATE INDEX idx_sim_strategy ON betting_simulations(strategy);
+CREATE INDEX idx_sim_result ON betting_simulations(result);
+CREATE INDEX idx_sim_placed ON betting_simulations(bet_placed_at DESC);
+
+-- ==================== BANKROLL TRACKING TABLE ====================
+CREATE TABLE IF NOT EXISTS bankroll_history (
+    history_id SERIAL PRIMARY KEY,
+    strategy VARCHAR(50) NOT NULL,
+    bankroll DECIMAL(10,2) NOT NULL,
+    total_staked DECIMAL(10,2) NOT NULL,
+    total_profit DECIMAL(10,2) NOT NULL,
+    total_bets INTEGER NOT NULL,
+    wins INTEGER NOT NULL,
+    losses INTEGER NOT NULL,
+    win_rate DECIMAL(5,2),
+    roi DECIMAL(6,2),
+    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX idx_bankroll_strategy ON bankroll_history(strategy);
+CREATE INDEX idx_bankroll_recorded ON bankroll_history(recorded_at DESC);
+
+-- ==================== VALUE BETS TABLE ====================
+CREATE TABLE IF NOT EXISTS value_bets (
+    value_bet_id SERIAL PRIMARY KEY,
+    match_id INTEGER REFERENCES matches(match_id) ON DELETE CASCADE,
+    sportsbook VARCHAR(50) NOT NULL,
+    predicted_winner VARCHAR(255) NOT NULL,
+    our_probability DECIMAL(5,2) NOT NULL,
+    bookmaker_probability DECIMAL(5,2) NOT NULL,
+    edge DECIMAL(5,2) NOT NULL,  -- Our edge in percentage points
+    bookmaker_odds DECIMAL(6,2) NOT NULL,
+    recommended_stake DECIMAL(10,2),
+    is_active BOOLEAN DEFAULT true,
+    identified_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    expires_at TIMESTAMP
+);
+
+CREATE INDEX idx_value_match ON value_bets(match_id);
+CREATE INDEX idx_value_edge ON value_bets(edge DESC);
+CREATE INDEX idx_value_active ON value_bets(is_active);
+
+-- ==================== ODDS COMPARISON TABLE ====================
+CREATE TABLE IF NOT EXISTS odds_comparisons (
+    comparison_id SERIAL PRIMARY KEY,
+    match_id INTEGER REFERENCES matches(match_id) ON DELETE CASCADE,
+    best_player1_odds DECIMAL(6,2),
+    best_player1_sportsbook VARCHAR(50),
+    best_player2_odds DECIMAL(6,2),
+    best_player2_sportsbook VARCHAR(50),
+    avg_player1_odds DECIMAL(6,2),
+    avg_player2_odds DECIMAL(6,2),
+    num_sportsbooks INTEGER,
+    comparison_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(match_id, comparison_date)
+);
+
+CREATE INDEX idx_comparison_match ON odds_comparisons(match_id);
+CREATE INDEX idx_comparison_date ON odds_comparisons(comparison_date DESC);
+
+-- ==================== USEFUL VIEWS FOR BETTING ====================
+
+-- View: Best available odds for each match
+CREATE OR REPLACE VIEW best_odds_by_match AS
+SELECT 
+    m.match_id,
+    m.tournament,
+    p1.name as player1_name,
+    p2.name as player2_name,
+    MAX(CASE WHEN so.player1_name = p1.name THEN so.player1_odds END) as best_player1_odds,
+    MAX(CASE WHEN so.player1_name = p1.name THEN so.sportsbook END) as best_player1_book,
+    MAX(CASE WHEN so.player2_name = p2.name THEN so.player2_odds END) as best_player2_odds,
+    MAX(CASE WHEN so.player2_name = p2.name THEN so.sportsbook END) as best_player2_book
+FROM matches m
+JOIN players p1 ON m.player1_id = p1.player_id
+JOIN players p2 ON m.player2_id = p2.player_id
+LEFT JOIN sportsbook_odds so ON m.match_id = so.match_id
+WHERE m.match_date >= CURRENT_DATE AND m.winner_id IS NULL
+GROUP BY m.match_id, m.tournament, p1.name, p2.name;
+
+-- View: Active value betting opportunities
+CREATE OR REPLACE VIEW active_value_opportunities AS
+SELECT 
+    vb.*,
+    m.tournament,
+    m.surface,
+    m.match_date,
+    p1.name as player1_name,
+    p2.name as player2_name
+FROM value_bets vb
+JOIN matches m ON vb.match_id = m.match_id
+JOIN players p1 ON m.player1_id = p1.player_id
+JOIN players p2 ON m.player2_id = p2.player_id
+WHERE vb.is_active = true 
+  AND m.match_date >= CURRENT_DATE
+  AND m.winner_id IS NULL
+ORDER BY vb.edge DESC;
+
+-- View: Betting simulation performance by strategy
+CREATE OR REPLACE VIEW strategy_performance AS
+SELECT 
+    strategy,
+    COUNT(*) as total_bets,
+    SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) as wins,
+    SUM(CASE WHEN result = 'loss' THEN 1 ELSE 0 END) as losses,
+    ROUND(100.0 * SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) / 
+          NULLIF(COUNT(CASE WHEN result IN ('win', 'loss') THEN 1 END), 0), 2) as win_rate,
+    ROUND(SUM(stake), 2) as total_staked,
+    ROUND(SUM(profit), 2) as total_profit,
+    ROUND(100.0 * SUM(profit) / NULLIF(SUM(stake), 0), 2) as roi,
+    ROUND(AVG(odds), 2) as avg_odds,
+    ROUND(AVG(confidence), 2) as avg_confidence
+FROM betting_simulations
+WHERE result IN ('win', 'loss')
+GROUP BY strategy
+ORDER BY roi DESC;
+
+-- View: Sportsbook value comparison
+CREATE OR REPLACE VIEW sportsbook_roi_analysis AS
+SELECT 
+    sportsbook,
+    COUNT(*) as total_bets,
+    SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) as wins,
+    ROUND(100.0 * SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) / 
+          NULLIF(COUNT(*), 0), 2) as win_rate,
+    ROUND(SUM(stake), 2) as total_staked,
+    ROUND(SUM(profit), 2) as total_profit,
+    ROUND(100.0 * SUM(profit) / NULLIF(SUM(stake), 0), 2) as roi,
+    ROUND(AVG(odds), 2) as avg_odds
+FROM betting_simulations
+WHERE result IN ('win', 'loss')
+  AND sportsbook IS NOT NULL
+GROUP BY sportsbook
+ORDER BY roi DESC;
+
+-- View: Daily betting performance
+CREATE OR REPLACE VIEW daily_betting_performance AS
+SELECT 
+    DATE(bs.bet_placed_at) as bet_date,
+    COUNT(*) as bets_placed,
+    SUM(CASE WHEN bs.result = 'win' THEN 1 ELSE 0 END) as wins,
+    ROUND(SUM(bs.stake), 2) as total_staked,
+    ROUND(SUM(bs.profit), 2) as daily_profit,
+    ROUND(100.0 * SUM(bs.profit) / NULLIF(SUM(bs.stake), 0), 2) as daily_roi
+FROM betting_simulations bs
+WHERE bs.result IN ('win', 'loss')
+GROUP BY DATE(bs.bet_placed_at)
+ORDER BY bet_date DESC;
+
+-- View: Prediction vs odds comparison
+CREATE OR REPLACE VIEW prediction_odds_comparison AS
+SELECT 
+    m.match_id,
+    m.tournament,
+    m.match_date,
+    p1.name as player1_name,
+    p2.name as player2_name,
+    pred.confidence_score as our_confidence,
+    ROUND(100.0 / pred.confidence_score, 2) as our_implied_odds,
+    so.sportsbook,
+    so.player1_odds,
+    so.player2_odds,
+    CASE 
+        WHEN pred.predicted_winner = m.player1_id THEN so.player1_odds
+        ELSE so.player2_odds 
+    END as winner_odds,
+    CASE 
+        WHEN pred.predicted_winner = m.player1_id THEN so.player1_implied_prob
+        ELSE so.player2_implied_prob 
+    END as bookmaker_implied_prob,
+    ROUND(pred.confidence_score - 
+          CASE 
+              WHEN pred.predicted_winner = m.player1_id THEN so.player1_implied_prob
+              ELSE so.player2_implied_prob 
+          END, 2) as our_edge
+FROM predictions pred
+JOIN matches m ON pred.match_id = m.match_id
+JOIN players p1 ON m.player1_id = p1.player_id
+JOIN players p2 ON m.player2_id = p2.player_id
+LEFT JOIN sportsbook_odds so ON m.match_id = so.match_id
+WHERE m.match_date >= CURRENT_DATE
+  AND m.winner_id IS NULL;
+
+-- ==================== FUNCTIONS ====================
+
+-- Function to calculate implied probability from decimal odds
+CREATE OR REPLACE FUNCTION calculate_implied_probability(decimal_odds DECIMAL)
+RETURNS DECIMAL AS $$
+BEGIN
+    RETURN ROUND(100.0 / decimal_odds, 2);
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- Function to convert American odds to decimal
+CREATE OR REPLACE FUNCTION american_to_decimal(american_odds INTEGER)
+RETURNS DECIMAL AS $$
+BEGIN
+    IF american_odds > 0 THEN
+        RETURN ROUND((american_odds / 100.0) + 1, 2);
+    ELSE
+        RETURN ROUND((100.0 / ABS(american_odds)) + 1, 2);
+    END IF;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- Function to convert decimal odds to American
+CREATE OR REPLACE FUNCTION decimal_to_american(decimal_odds DECIMAL)
+RETURNS INTEGER AS $$
+BEGIN
+    IF decimal_odds >= 2.0 THEN
+        RETURN ROUND((decimal_odds - 1) * 100)::INTEGER;
+    ELSE
+        RETURN ROUND(-100 / (decimal_odds - 1))::INTEGER;
+    END IF;
+END;
+$$ LANGUAGE plpgsql IMMUTABLE;
+
+-- Function to identify value bets
+CREATE OR REPLACE FUNCTION identify_value_bets(min_edge DECIMAL DEFAULT 5.0)
+RETURNS TABLE(
+    match_id INTEGER,
+    predicted_winner VARCHAR,
+    sportsbook VARCHAR,
+    edge DECIMAL,
+    our_prob DECIMAL,
+    book_prob DECIMAL,
+    odds DECIMAL
+) AS $$
+BEGIN
+    RETURN QUERY
+    SELECT 
+        poc.match_id,
+        CASE 
+            WHEN pred.predicted_winner = m.player1_id THEN p1.name
+            ELSE p2.name
+        END as predicted_winner,
+        poc.sportsbook,
+        poc.our_edge as edge,
+        pred.confidence_score as our_prob,
+        CASE 
+            WHEN pred.predicted_winner = m.player1_id THEN poc.player1_implied_prob
+            ELSE poc.player2_implied_prob
+        END as book_prob,
+        poc.winner_odds as odds
+    FROM prediction_odds_comparison poc
+    JOIN predictions pred ON poc.match_id = pred.match_id
+    JOIN matches m ON poc.match_id = m.match_id
+    JOIN players p1 ON m.player1_id = p1.player_id
+    JOIN players p2 ON m.player2_id = p2.player_id
+    WHERE poc.our_edge >= min_edge
+    ORDER BY poc.our_edge DESC;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Trigger to update implied probabilities when odds are inserted
+CREATE OR REPLACE FUNCTION update_implied_probabilities()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.player1_implied_prob := calculate_implied_probability(NEW.player1_odds);
+    NEW.player2_implied_prob := calculate_implied_probability(NEW.player2_odds);
+    NEW.vig := ROUND((NEW.player1_implied_prob + NEW.player2_implied_prob - 100), 2);
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER odds_implied_prob_trigger
+BEFORE INSERT OR UPDATE ON sportsbook_odds
+FOR EACH ROW
+EXECUTE FUNCTION update_implied_probabilities();
+
+-- Trigger to update bankroll history after bet result
+CREATE OR REPLACE FUNCTION update_bankroll_after_bet()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.result != OLD.result AND NEW.result IN ('win', 'loss') THEN
+        -- Update bankroll history for this strategy
+        INSERT INTO bankroll_history (strategy, bankroll, total_staked, total_profit, total_bets, wins, losses, win_rate, roi)
+        SELECT 
+            NEW.strategy,
+            1000 + SUM(profit) as bankroll,  -- Assuming starting bankroll of 1000
+            SUM(stake) as total_staked,
+            SUM(profit) as total_profit,
+            COUNT(*) as total_bets,
+            SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) as wins,
+            SUM(CASE WHEN result = 'loss' THEN 1 ELSE 0 END) as losses,
+            ROUND(100.0 * SUM(CASE WHEN result = 'win' THEN 1 ELSE 0 END) / COUNT(*), 2) as win_rate,
+            ROUND(100.0 * SUM(profit) / SUM(stake), 2) as roi
+        FROM betting_simulations
+        WHERE strategy = NEW.strategy
+          AND result IN ('win', 'loss');
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER bankroll_update_trigger
+AFTER UPDATE ON betting_simulations
+FOR EACH ROW
+EXECUTE FUNCTION update_bankroll_after_bet();
+
+-- ==================== SAMPLE DATA ====================
+
+-- Insert sample sportsbook odds for existing matches
+INSERT INTO sportsbook_odds (match_id, sportsbook, player1_name, player2_name, player1_odds, player2_odds, player1_american, player2_american)
+SELECT 
+    m.match_id,
+    'draftkings',
+    p1.name,
+    p2.name,
+    CASE 
+        WHEN p1.ranking < p2.ranking THEN 1.70 + (RANDOM() * 0.3)
+        ELSE 2.20 + (RANDOM() * 0.5)
+    END,
+    CASE 
+        WHEN p1.ranking > p2.ranking THEN 1.70 + (RANDOM() * 0.3)
+        ELSE 2.20 + (RANDOM() * 0.5)
+    END,
+    CASE 
+        WHEN p1.ranking < p2.ranking THEN -140 + (RANDOM() * 20)::INTEGER
+        ELSE 120 + (RANDOM() * 80)::INTEGER
+    END,
+    CASE 
+        WHEN p1.ranking > p2.ranking THEN -140 + (RANDOM() * 20)::INTEGER
+        ELSE 120 + (RANDOM() * 80)::INTEGER
+    END
+FROM matches m
+JOIN players p1 ON m.player1_id = p1.player_id
+JOIN players p2 ON m.player2_id = p2.player_id
+WHERE m.match_date >= CURRENT_DATE
+ON CONFLICT (match_id, sportsbook) DO NOTHING;
+
+-- Insert odds from other sportsbooks
+INSERT INTO sportsbook_odds (match_id, sportsbook, player1_name, player2_name, player1_odds, player2_odds, player1_american, player2_american)
+SELECT 
+    match_id,
+    book,
+    player1_name,
+    player2_name,
+    player1_odds + (RANDOM() * 0.2 - 0.1),  -- Slight variation
+    player2_odds + (RANDOM() * 0.2 - 0.1),
+    player1_american + (RANDOM() * 10 - 5)::INTEGER,
+    player2_american + (RANDOM() * 10 - 5)::INTEGER
+FROM sportsbook_odds
+CROSS JOIN (VALUES ('fanduel'), ('pinnacle'), ('betmgm')) AS books(book)
+WHERE sportsbook = 'draftkings'
+ON CONFLICT (match_id, sportsbook) DO NOTHING;
+
+-- Grant permissions
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO postgres;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO postgres;
+
+-- Summary
+SELECT 'Betting system schema created successfully!' as status;
+SELECT COUNT(*) as total_odds FROM sportsbook_odds;
+SELECT COUNT(DISTINCT sportsbook) as num_sportsbooks FROM sportsbook_odds;
