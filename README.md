@@ -1,4 +1,4 @@
-This model has been utilized for around 18 months and has a PNL in the range of 75-100 in profit while managing vig/juice on a multitude of sportsbooks whether offshore or trad. Being able to use it was useful but with more and more replicable uses of it, the usefulness has decreased and can be publicized for more widespread use if found useful. 
+This model has been utilized for around 18 months and has a +PNL while managing vig/juice on a multitude of sportsbooks whether offshore or trad. Being able to use it was useful but with more and more replicable uses of it, the usefulness has decreased and can be publicized for more widespread use if found useful. 
 
 The betting simulation system provides comprehensive tools for:
 
